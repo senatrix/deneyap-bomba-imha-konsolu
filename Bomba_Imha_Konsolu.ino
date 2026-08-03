@@ -1468,7 +1468,7 @@ void showFinalSuccessScreen(
   display.print(score);
 
   display.setCursor(72, 55);
-  display.print("KALAN:");
+  display.print("SURE:");
   display.print(remainingSeconds);
   display.print("s");
 
