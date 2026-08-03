@@ -7,9 +7,12 @@
   2. Potansiyometre ile hedef degeri ayarlama
   3. 6 eksen veya 9 eksen IMU ile yon komutlarini tamamlama
 
-  Not: 9 eksen sensor kullanildiginda bu projede yalnizca
-  ivmeolcer ve jiroskop verileri kullanilir. Bu nedenle
-  6 eksen sensor de proje icin yeterlidir.
+  IMU bolumunde ivmeolcer ve jiroskop verileri;
+  bias kalibrasyonu, dusuk geciren filtre, tamamlayici filtre
+  ve hareketli ortalama kullanilarak islenir.
+
+  Not: 9 eksen sensor kullanildiginda manyetometre bu projede
+  kullanilmaz. Bu nedenle 6 eksen sensor de yeterlidir.
 
   OLED ve IMU ayni I2C hattini kullanir:
   SDA = GPIO 4, SCL = GPIO 15
@@ -72,21 +75,40 @@ const unsigned long POT_HOLD_DURATION = 2000;
 // ==================================================
 
 /*
-  Artik belirli bir aciyi tam olarak ayarlamak gerekmiyor.
-  Ekrandaki yone dogru yaklasik 11 derece egmek yeterli.
-  Ardindan kart merkeze geri getiriliyor.
+  IMU acilari yalnizca ivmeolcerden hesaplanmiyor.
+  Jiroskop ve ivmeolcer tamamlayici filtre ile birlestirilir.
+  Ardindan kisa bir hareketli ortalama uygulanir.
+
+  Boylece ani sarsintilar daha az etkilerken yon komutlari
+  oyunda yeterince hizli algilanir.
 */
 const float IMU_TILT_THRESHOLD = 11.0;
 
 // Kartin yeniden merkezde kabul edilecegi aci araligi
 const float IMU_CENTER_TOLERANCE = 7.0;
 
-// Ani sensor gurultusunun komut sayilmamasi icin kisa onay sureleri
+// Komutun tesadufi bir sensor gurultusu olmadigini dogrulama sureleri
 const unsigned long IMU_TILT_CONFIRM_DURATION = 250;
 const unsigned long IMU_CENTER_CONFIRM_DURATION = 250;
 
 // Tamamlanacak rastgele yon komutu sayisi
 const int IMU_COMMAND_COUNT = 3;
+
+// Tamamlayici filtre: jiroskop %98, ivmeolcer %2
+const float IMU_COMPLEMENTARY_ALPHA = 0.98;
+
+// Ivmeolcer acilarina uygulanan dusuk geciren filtre katsayisi
+const float IMU_ACCEL_SMOOTHING = 0.10;
+
+// Bias kalibrasyonunda alinacak ornek sayisi
+const int IMU_CALIBRATION_SAMPLES = 1000;
+
+/*
+  Paylastigin calisan kodda 70 ornekli hareketli ortalama vardi.
+  Oyunda komutlara daha hizli tepki vermesi icin pencere 25 ornek
+  secildi. Daha fazla yumusatma istenirse bu deger artirilabilir.
+*/
+const int IMU_AVERAGE_WINDOW = 25;
 
 /*
   Fiziksel yonlerden biri ters cikarsa sadece ilgili
@@ -98,7 +120,6 @@ const int IMU_COMMAND_COUNT = 3;
 const int ROLL_DIRECTION_SIGN = 1;
 const int PITCH_DIRECTION_SIGN = 1;
 
-// ==================================================
 // JOYSTICK AYARLARI
 // ==================================================
 
@@ -188,17 +209,45 @@ unsigned long potHoldStartTime = 0;
 
 bool imuAvailable = false;
 
-float imuRollOffset = 0.0;
-float imuPitchOffset = 0.0;
+// Ham sensor verileri
+float accelX = 0.0;
+float accelY = 0.0;
+float accelZ = 0.0;
+float gyroX = 0.0;
+float gyroY = 0.0;
+float gyroZ = 0.0;
 
+// Kalibrasyonda hesaplanan sensor bias degerleri
+float accelXOffset = 0.0;
+float accelYOffset = 0.0;
+float accelZOffset = 0.0;
+float gyroXOffset = 0.0;
+float gyroYOffset = 0.0;
+float gyroZOffset = 0.0;
+
+// Ivmeolcerden hesaplanan ve yumusatilan acilar
+float accelAngleX = 0.0;
+float accelAngleY = 0.0;
+
+// Tamamlayici filtreden cikan acilar
+float imuPitch = 0.0;
+float imuRoll = 0.0;
+
+// Yon kontrolunde kullanilan hareketli ortalama sonuclari
 float filteredRoll = 0.0;
 float filteredPitch = 0.0;
 
-bool firstImuSample = true;
+float pitchValues[IMU_AVERAGE_WINDOW] = {0};
+float rollValues[IMU_AVERAGE_WINDOW] = {0};
+float pitchSum = 0.0;
+float rollSum = 0.0;
+int imuAverageIndex = 0;
+
+unsigned long imuPreviousTime = 0;
+
 bool imuPhaseTimerActive = false;
 unsigned long imuPhaseTimerStart = 0;
 
-// ==================================================
 // ZAMAN DEGISKENLERI
 // ==================================================
 
@@ -230,8 +279,10 @@ unsigned long lastButtonChangeTime = 0;
 void calibrateJoystick();
 bool isI2CDevicePresent(byte address);
 
-void readRawAngles(float &roll, float &pitch);
-void calibrateImuNeutral();
+void readImuSensors();
+void calibrateImuSensors();
+void resetImuFilter();
+void updateFilteredImuAngles();
 void generateImuSequence();
 
 bool isCurrentImuCommandReached();
@@ -272,6 +323,7 @@ void drawPotScreen(
 );
 void showPotSuccessScreen(unsigned long remainingTime);
 void showImuCalibrationScreen(int remainingSeconds);
+void showImuCalibrationProgress(int progress);
 void drawImuScreen(
   unsigned long remainingTime,
   int phaseProgress
@@ -466,18 +518,27 @@ void startImuStage() {
     return;
   }
 
-  // Kart duz konumdayken sifir noktasi alinir.
+  /*
+    Kalibrasyon boyunca oyuncunun suresi azalmasin.
+    Uc saniyelik hazirlik ve bias olcumu tamamlandiktan sonra
+    oyun sayaci kaldigi yerden devam eder.
+  */
+  unsigned long calibrationPauseStart = millis();
+
   for (int i = 3; i >= 1; i--) {
     showImuCalibrationScreen(i);
     delay(1000);
   }
 
-  calibrateImuNeutral();
+  calibrateImuSensors();
+  resetImuFilter();
+
+  gameStartTime += millis() - calibrationPauseStart;
+
   generateImuSequence();
 
   imuCommandIndex = 0;
   imuGesturePhase = WAIT_FOR_TILT;
-  firstImuSample = true;
   imuPhaseTimerActive = false;
   imuPhaseTimerStart = 0;
   lastScreenUpdateTime = 0;
@@ -490,7 +551,6 @@ void startImuStage() {
   );
 }
 
-// ==================================================
 // RASTGELE SIFRE OLUSTUR
 // ==================================================
 
@@ -645,27 +705,13 @@ void updatePotStage() {
 void updateImuStage() {
   unsigned long currentTime = millis();
 
-  float rawRoll = 0.0;
-  float rawPitch = 0.0;
-
-  readRawAngles(rawRoll, rawPitch);
-
-  // Kalibrasyonda olculen duz konumu sifir kabul et.
-  rawRoll -= imuRollOffset;
-  rawPitch -= imuPitchOffset;
-
-  // Onceki surume gore biraz daha hizli tepki veren filtre.
-  if (firstImuSample) {
-    filteredRoll = rawRoll;
-    filteredPitch = rawPitch;
-    firstImuSample = false;
-  } else {
-    filteredRoll =
-      (filteredRoll * 0.70) + (rawRoll * 0.30);
-
-    filteredPitch =
-      (filteredPitch * 0.70) + (rawPitch * 0.30);
-  }
+  /*
+    Paylastigin calisan IMU kodundaki yontem burada kullanilir:
+    sensor biaslari cikarilir, ivmeolcer acilari yumusatilir,
+    jiroskopla tamamlayici filtre uygulanir ve son degerler
+    hareketli ortalamadan gecirilir.
+  */
+  updateFilteredImuAngles();
 
   bool phaseCondition = false;
   unsigned long requiredDuration = 0;
@@ -706,7 +752,7 @@ void updateImuStage() {
       imuPhaseTimerStart = 0;
 
       if (imuGesturePhase == WAIT_FOR_TILT) {
-        // Dogru yone egme algilandi. Simdi merkeze donulmeli.
+        // Dogru yone egme algilandi; simdi merkeze donulmeli.
         imuGesturePhase = WAIT_FOR_CENTER;
       } else {
         // Merkeze donuldu; bir komut tamamlandi.
@@ -739,7 +785,6 @@ void updateImuStage() {
   }
 }
 
-// ==================================================
 // SIFRE GOREVI JOYSTICK ISLEMLERI
 // ==================================================
 
@@ -813,59 +858,250 @@ bool isEnteredCodeCorrect() {
 }
 
 // ==================================================
-// IMU HAM ACILARI
+// IMU SENSOR VERILERINI OKU
 // ==================================================
 
-void readRawAngles(float &roll, float &pitch) {
-  float ax = AccGyro.readFloatAccelX();
-  float ay = AccGyro.readFloatAccelY();
-  float az = AccGyro.readFloatAccelZ();
+void readImuSensors() {
+  accelX =
+    AccGyro.readFloatAccelX() - accelXOffset;
 
-  roll =
-    atan2(ay, az)
-    * 180.0 / PI;
+  accelY =
+    AccGyro.readFloatAccelY() - accelYOffset;
 
-  pitch =
-    atan2(
-      -ax,
-      sqrt((ay * ay) + (az * az))
-    )
-    * 180.0 / PI;
+  accelZ =
+    AccGyro.readFloatAccelZ() - accelZOffset;
+
+  gyroX =
+    AccGyro.readFloatGyroX() - gyroXOffset;
+
+  gyroY =
+    AccGyro.readFloatGyroY() - gyroYOffset;
+
+  gyroZ =
+    AccGyro.readFloatGyroZ() - gyroZOffset;
 }
 
 // ==================================================
-// IMU DUZ KONUM KALIBRASYONU
+// IMU IVMEOLCER VE JIROSKOP BIAS KALIBRASYONU
 // ==================================================
 
-void calibrateImuNeutral() {
-  const int sampleCount = 60;
+void calibrateImuSensors() {
+  float axTotal = 0.0;
+  float ayTotal = 0.0;
+  float azTotal = 0.0;
+  float gxTotal = 0.0;
+  float gyTotal = 0.0;
+  float gzTotal = 0.0;
 
-  float rollTotal = 0.0;
-  float pitchTotal = 0.0;
+  for (int i = 0; i < IMU_CALIBRATION_SAMPLES; i++) {
+    axTotal += AccGyro.readFloatAccelX();
+    ayTotal += AccGyro.readFloatAccelY();
+    azTotal += AccGyro.readFloatAccelZ();
 
-  for (int i = 0; i < sampleCount; i++) {
-    float roll = 0.0;
-    float pitch = 0.0;
+    gxTotal += AccGyro.readFloatGyroX();
+    gyTotal += AccGyro.readFloatGyroY();
+    gzTotal += AccGyro.readFloatGyroZ();
 
-    readRawAngles(roll, pitch);
+    if (i % 20 == 0) {
+      int progress = map(
+        i,
+        0,
+        IMU_CALIBRATION_SAMPLES,
+        0,
+        100
+      );
 
-    rollTotal += roll;
-    pitchTotal += pitch;
+      showImuCalibrationProgress(progress);
+    }
 
-    delay(15);
+    delay(5);
   }
 
-  imuRollOffset = rollTotal / sampleCount;
-  imuPitchOffset = pitchTotal / sampleCount;
+  accelXOffset =
+    axTotal / IMU_CALIBRATION_SAMPLES;
 
-  Serial.print("IMU roll sifir: ");
-  Serial.println(imuRollOffset);
+  accelYOffset =
+    ayTotal / IMU_CALIBRATION_SAMPLES;
 
-  Serial.print("IMU pitch sifir: ");
-  Serial.println(imuPitchOffset);
+  /*
+    Kart duzken Z ekseninde yercekimi yaklasik 1 g'dir.
+    Bu nedenle ortalamadan 1 g cikarilarak yalnizca bias tutulur.
+  */
+  accelZOffset =
+    (azTotal / IMU_CALIBRATION_SAMPLES) - 1.0;
+
+  gyroXOffset =
+    gxTotal / IMU_CALIBRATION_SAMPLES;
+
+  gyroYOffset =
+    gyTotal / IMU_CALIBRATION_SAMPLES;
+
+  gyroZOffset =
+    gzTotal / IMU_CALIBRATION_SAMPLES;
+
+  showImuCalibrationProgress(100);
+  delay(200);
+
+  Serial.println("IMU kalibrasyonu tamamlandi.");
+
+  Serial.print("Accel offset X/Y/Z: ");
+  Serial.print(accelXOffset, 4);
+  Serial.print(", ");
+  Serial.print(accelYOffset, 4);
+  Serial.print(", ");
+  Serial.println(accelZOffset, 4);
+
+  Serial.print("Gyro offset X/Y/Z: ");
+  Serial.print(gyroXOffset, 4);
+  Serial.print(", ");
+  Serial.print(gyroYOffset, 4);
+  Serial.print(", ");
+  Serial.println(gyroZOffset, 4);
 }
 
 // ==================================================
+// IMU FILTRESINI BASLANGIC DEGERLERIYLE HAZIRLA
+// ==================================================
+
+void resetImuFilter() {
+  readImuSensors();
+
+  float accAngleXRaw =
+    atan2(
+      accelY,
+      sqrt(
+        (accelX * accelX)
+        + (accelZ * accelZ)
+      )
+    )
+    * 180.0 / PI;
+
+  float accAngleYRaw =
+    atan2(
+      -accelX,
+      sqrt(
+        (accelY * accelY)
+        + (accelZ * accelZ)
+      )
+    )
+    * 180.0 / PI;
+
+  accelAngleX = accAngleXRaw;
+  accelAngleY = accAngleYRaw;
+
+  imuPitch = accelAngleX;
+  imuRoll = accelAngleY;
+
+  pitchSum = 0.0;
+  rollSum = 0.0;
+  imuAverageIndex = 0;
+
+  /*
+    Dizi sifirlarla baslatilirsa ilk saniyelerde acilar gereksiz
+    sekilde kucuk gorunur. Bu nedenle tum pencere ilk gercek
+    olcumle doldurulur.
+  */
+  for (int i = 0; i < IMU_AVERAGE_WINDOW; i++) {
+    pitchValues[i] = imuPitch;
+    rollValues[i] = imuRoll;
+    pitchSum += imuPitch;
+    rollSum += imuRoll;
+  }
+
+  filteredPitch = imuPitch;
+  filteredRoll = imuRoll;
+  imuPreviousTime = millis();
+}
+
+// ==================================================
+// TAMAMLAYICI FILTRE VE HAREKETLI ORTALAMA
+// ==================================================
+
+void updateFilteredImuAngles() {
+  readImuSensors();
+
+  unsigned long currentTime = millis();
+
+  float elapsedTime =
+    (currentTime - imuPreviousTime) / 1000.0;
+
+  imuPreviousTime = currentTime;
+
+  /*
+    Ilk okumada veya beklenmedik uzun bir duraklamada filtreye
+    cok buyuk zaman farki girmesini engelle.
+  */
+  if (elapsedTime <= 0.0 || elapsedTime > 0.20) {
+    elapsedTime = 0.01;
+  }
+
+  float accAngleXRaw =
+    atan2(
+      accelY,
+      sqrt(
+        (accelX * accelX)
+        + (accelZ * accelZ)
+      )
+    )
+    * 180.0 / PI;
+
+  float accAngleYRaw =
+    atan2(
+      -accelX,
+      sqrt(
+        (accelY * accelY)
+        + (accelZ * accelZ)
+      )
+    )
+    * 180.0 / PI;
+
+  // Ivmeolcer acilarindaki ani degisimleri yumusat.
+  accelAngleX =
+    accelAngleX * (1.0 - IMU_ACCEL_SMOOTHING)
+    + accAngleXRaw * IMU_ACCEL_SMOOTHING;
+
+  accelAngleY =
+    accelAngleY * (1.0 - IMU_ACCEL_SMOOTHING)
+    + accAngleYRaw * IMU_ACCEL_SMOOTHING;
+
+  /*
+    Jiroskop hizli hareketlere iyi tepki verir fakat zamanla kayar.
+    Ivmeolcer uzun vadede yercekimini referans alir fakat sarsintidan
+    etkilenir. Tamamlayici filtre iki sensorun guclu yanlarini birlestirir.
+  */
+  imuPitch =
+    IMU_COMPLEMENTARY_ALPHA
+    * (imuPitch + gyroX * elapsedTime)
+    + (1.0 - IMU_COMPLEMENTARY_ALPHA)
+    * accelAngleX;
+
+  imuRoll =
+    IMU_COMPLEMENTARY_ALPHA
+    * (imuRoll + gyroY * elapsedTime)
+    + (1.0 - IMU_COMPLEMENTARY_ALPHA)
+    * accelAngleY;
+
+  // En eski degeri toplamdan cikar.
+  pitchSum -= pitchValues[imuAverageIndex];
+  rollSum -= rollValues[imuAverageIndex];
+
+  // Yeni degeri pencereye ekle.
+  pitchValues[imuAverageIndex] = imuPitch;
+  rollValues[imuAverageIndex] = imuRoll;
+
+  pitchSum += imuPitch;
+  rollSum += imuRoll;
+
+  imuAverageIndex =
+    (imuAverageIndex + 1) % IMU_AVERAGE_WINDOW;
+
+  filteredPitch =
+    pitchSum / IMU_AVERAGE_WINDOW;
+
+  filteredRoll =
+    rollSum / IMU_AVERAGE_WINDOW;
+}
+
 // IMU ICIN RASTGELE YON DIZISI OLUSTUR
 // ==================================================
 
@@ -1322,6 +1558,52 @@ void showImuCalibrationScreen(
 }
 
 // ==================================================
+
+// ==================================================
+// IMU BIAS OLCUMU ILERLEME EKRANI
+// ==================================================
+
+void showImuCalibrationProgress(int progress) {
+  display.clearDisplay();
+
+  drawCenteredText("HAREKET ETTIRME", 7, 1);
+  drawCenteredText("IMU OLCULUYOR", 21, 1);
+
+  display.drawRect(
+    9,
+    40,
+    110,
+    10,
+    SSD1306_WHITE
+  );
+
+  int progressWidth = constrain(
+    (int)map(
+      progress,
+      0,
+      100,
+      0,
+      106
+    ),
+    0,
+    106
+  );
+
+  display.fillRect(
+    11,
+    42,
+    progressWidth,
+    6,
+    SSD1306_WHITE
+  );
+
+  String progressText = String(progress);
+  progressText += "%";
+
+  drawCenteredText(progressText, 54, 1);
+  display.display();
+}
+
 // IMU YON KOMUTU EKRANI
 // ==================================================
 
@@ -1439,8 +1721,8 @@ void showFinalSuccessScreen(
   // Maksimum skor 900'dur.
   int score = remainingTime / 100;
 
-  // Final ekraninda oyunda kalan tam saniye gosterilir.
-  int remainingSeconds = remainingTime / 1000;
+  int remainingSeconds =
+    remainingTime / 1000;
 
   display.clearDisplay();
 
@@ -1468,7 +1750,7 @@ void showFinalSuccessScreen(
   display.print(score);
 
   display.setCursor(72, 55);
-  display.print("SURE:");
+  display.print("KALAN:");
   display.print(remainingSeconds);
   display.print("s");
 
@@ -1482,7 +1764,6 @@ void showFinalSuccessScreen(
   Serial.println(" saniye");
 }
 
-// ==================================================
 // SURE DOLDU EKRANI
 // ==================================================
 
