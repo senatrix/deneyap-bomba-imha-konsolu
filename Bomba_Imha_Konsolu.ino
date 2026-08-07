@@ -2,20 +2,10 @@
   Proje: Bomba Imha Konsolu
   Kart: Deneyap Kart 1A
 
-  Oyun uc gorevden olusur:
-  1. Joystick ile dort haneli sifreyi girme
-  2. Potansiyometre ile hedef degeri ayarlama
-  3. 6 eksen veya 9 eksen IMU ile yon komutlarini tamamlama
+  Oyun uc gorevden olusur: sifre girme (joystick), frekans
+  ayarlama (potansiyometre), yon komutlari (6 eksen IMU).
 
-  IMU bolumunde ivmeolcer ve jiroskop verileri;
-  bias kalibrasyonu, dusuk geciren filtre, tamamlayici filtre
-  ve hareketli ortalama kullanilarak islenir.
-
-  Not: 9 eksen sensor kullanildiginda manyetometre bu projede
-  kullanilmaz. Bu nedenle 6 eksen sensor de yeterlidir.
-
-  OLED ve IMU ayni I2C hattini kullanir:
-  SDA = GPIO 4, SCL = GPIO 15
+  OLED ve IMU ayni I2C hattini kullanir: SDA = GPIO 4, SCL = GPIO 15
 */
 
 #include <Arduino.h>
@@ -24,6 +14,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Deneyap_6EksenAtaletselOlcumBirimi.h>
+#include <Deneyap_KumandaKolu.h>
 
 // ==================================================
 // OLED AYARLARI
@@ -45,22 +36,18 @@ Adafruit_SSD1306 display(
 // PINLER
 // ==================================================
 
-#define JOY_X_PIN A0
-#define JOY_Y_PIN A1
-#define JOY_SW_PIN D0
+// Varsayilan I2C adresi 0x1A'dir; bu karttaki modulde ADR1
+// pedi kisa devre oldugu icin gercek adres 0x1B.
+#define JOYSTICK_I2C_ADDRESS 0x1B
+
 #define POT_PIN A2
 
 // ==================================================
 // OYUN AYARLARI
 // ==================================================
 
-// Toplam oyun suresi: 90 saniye
 const unsigned long GAME_DURATION = 90000;
-
-// Yanlis sifre cezası: 5 saniye
 const unsigned long WRONG_CODE_PENALTY = 5000;
-
-// OLED yenileme araligi
 const unsigned long SCREEN_UPDATE_TIME = 80;
 
 // ==================================================
@@ -74,14 +61,6 @@ const unsigned long POT_HOLD_DURATION = 2000;
 // IMU YON KOMUTU GOREVI AYARLARI
 // ==================================================
 
-/*
-  IMU acilari yalnizca ivmeolcerden hesaplanmiyor.
-  Jiroskop ve ivmeolcer tamamlayici filtre ile birlestirilir.
-  Ardindan kisa bir hareketli ortalama uygulanir.
-
-  Boylece ani sarsintilar daha az etkilerken yon komutlari
-  oyunda yeterince hizli algilanir.
-*/
 const float IMU_TILT_THRESHOLD = 11.0;
 
 // Kartin yeniden merkezde kabul edilecegi aci araligi
@@ -103,20 +82,10 @@ const float IMU_ACCEL_SMOOTHING = 0.10;
 // Bias kalibrasyonunda alinacak ornek sayisi
 const int IMU_CALIBRATION_SAMPLES = 1000;
 
-/*
-  Paylastigin calisan kodda 70 ornekli hareketli ortalama vardi.
-  Oyunda komutlara daha hizli tepki vermesi icin pencere 25 ornek
-  secildi. Daha fazla yumusatma istenirse bu deger artirilabilir.
-*/
 const int IMU_AVERAGE_WINDOW = 25;
 
-/*
-  Fiziksel yonlerden biri ters cikarsa sadece ilgili
-  isareti 1 yerine -1 yapabilirsin.
-
-  SAGA/SOLA ters ise: ROLL_DIRECTION_SIGN = -1
-  ONE/GERI ters ise: PITCH_DIRECTION_SIGN = -1
-*/
+// Fiziksel yon tersse ilgili isareti -1 yap
+// (SAGA/SOLA icin ROLL_DIRECTION_SIGN, ONE/GERI icin PITCH_DIRECTION_SIGN).
 const int ROLL_DIRECTION_SIGN = 1;
 const int PITCH_DIRECTION_SIGN = 1;
 
@@ -127,11 +96,17 @@ const int JOY_MOVE_THRESHOLD = 250;
 const int JOY_RELEASE_THRESHOLD = 120;
 const unsigned long BUTTON_DEBOUNCE_TIME = 50;
 
+// Kumanda kolu sabitken ham okuma birkac birim oynayabiliyor
+// (ör. 505-510 arasi); bu gurultuyu bastirmak icin hafif bir
+// alcak geciren filtre uygulaniyor.
+const int JOY_FILTER_WEIGHT = 3;
+
 // ==================================================
 // SENSOR NESNESI
 // ==================================================
 
 LSM6DSM AccGyro;
+Joystick Kumanda;
 
 // ==================================================
 // JOYSTICK HAREKETLERI
@@ -261,7 +236,10 @@ unsigned long lastScreenUpdateTime = 0;
 
 int joystickCenterX = 512;
 int joystickCenterY = 512;
+int filteredJoyX = 512;
+int filteredJoyY = 512;
 bool joystickReady = true;
+bool joystickAvailable = false;
 
 // ==================================================
 // JOYSTICK BUTON DEGISKENLERI
@@ -278,6 +256,7 @@ unsigned long lastButtonChangeTime = 0;
 
 void calibrateJoystick();
 bool isI2CDevicePresent(byte address);
+void scanI2CBus();
 
 void readImuSensors();
 void calibrateImuSensors();
@@ -340,20 +319,54 @@ void setup() {
   Serial.begin(115200);
   delay(500);
 
-  // OLED ve IMU ayni I2C hattini kullanir.
-  // SDA = GPIO 4, SCL = GPIO 15
   Wire.begin(4, 15);
 
   // Analog okumalar 0-1023 araliginda olsun.
   analogReadResolution(10);
 
-  pinMode(JOY_X_PIN, INPUT);
-  pinMode(JOY_Y_PIN, INPUT);
-  pinMode(JOY_SW_PIN, INPUT_PULLUP);
   pinMode(POT_PIN, INPUT);
+
+  // I2C hattinda hangi adreslerin cevap verdigini
+  // Seri Monitor'e yazdir (donanim sorununu bulmak icin).
+  scanI2CBus();
+
+  // Joystick I2C hatta cevap vermezse xRead()/yRead() sonsuza
+  // kadar bekleyip kartin kilitlenmesine sebep olur; bu yuzden
+  // hem ACK kontrolu hem de begin() sonucu birlikte degerlendirilir.
+  joystickAvailable =
+    isI2CDevicePresent(JOYSTICK_I2C_ADDRESS)
+    && Kumanda.begin(JOYSTICK_I2C_ADDRESS);
+
+  if (joystickAvailable) {
+    Serial.print("Joystick bulundu: 0x");
+    Serial.println(JOYSTICK_I2C_ADDRESS, HEX);
+  } else {
+    Serial.print("Joystick bulunamadi: 0x");
+    Serial.println(JOYSTICK_I2C_ADDRESS, HEX);
+  }
 
   if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS)) {
     Serial.println("OLED baslatilamadi!");
+
+    while (true) {
+      delay(100);
+    }
+  }
+
+  if (!joystickAvailable) {
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextWrap(false);
+
+    drawCenteredText("JOYSTICK YOK!", 5, 2);
+    display.drawLine(5, 29, 122, 29, SSD1306_WHITE);
+
+    String addrText = "ADRES 0x";
+    addrText += String(JOYSTICK_I2C_ADDRESS, HEX);
+    drawCenteredText(addrText, 36, 1);
+    drawCenteredText("BAGLANTIYI KONTROL ET", 50, 1);
+
+    display.display();
 
     while (true) {
       delay(100);
@@ -371,14 +384,17 @@ void setup() {
 
   calibrateJoystick();
 
-  buttonIdleState = digitalRead(JOY_SW_PIN);
+  buttonIdleState = Kumanda.swRead();
   lastButtonReading = buttonIdleState;
   stableButtonState = buttonIdleState;
 
-  imuAvailable = isI2CDevicePresent(0x6B);
+  // begin() WHO_AM_I registerini da dogrular; sadece ACK kontrolu
+  // yerine bu sonuc da imuAvailable kararina dahil edilir.
+  imuAvailable =
+    isI2CDevicePresent(0x6B)
+    && AccGyro.begin(0x6B) == IMU_SUCCESS;
 
   if (imuAvailable) {
-    AccGyro.begin(0x6B);
     Serial.println("IMU bulundu: 0x6B");
   } else {
     Serial.println("IMU bulunamadi: 0x6B");
@@ -518,11 +534,7 @@ void startImuStage() {
     return;
   }
 
-  /*
-    Kalibrasyon boyunca oyuncunun suresi azalmasin.
-    Uc saniyelik hazirlik ve bias olcumu tamamlandiktan sonra
-    oyun sayaci kaldigi yerden devam eder.
-  */
+  // Kalibrasyon suresince oyun sayaci durdurulur.
   unsigned long calibrationPauseStart = millis();
 
   for (int i = 3; i >= 1; i--) {
@@ -705,12 +717,6 @@ void updatePotStage() {
 void updateImuStage() {
   unsigned long currentTime = millis();
 
-  /*
-    Paylastigin calisan IMU kodundaki yontem burada kullanilir:
-    sensor biaslari cikarilir, ivmeolcer acilari yumusatilir,
-    jiroskopla tamamlayici filtre uygulanir ve son degerler
-    hareketli ortalamadan gecirilir.
-  */
   updateFilteredImuAngles();
 
   bool phaseCondition = false;
@@ -996,11 +1002,7 @@ void resetImuFilter() {
   rollSum = 0.0;
   imuAverageIndex = 0;
 
-  /*
-    Dizi sifirlarla baslatilirsa ilk saniyelerde acilar gereksiz
-    sekilde kucuk gorunur. Bu nedenle tum pencere ilk gercek
-    olcumle doldurulur.
-  */
+  // Pencere sifirla degil ilk gercek olcumle doldurulur.
   for (int i = 0; i < IMU_AVERAGE_WINDOW; i++) {
     pitchValues[i] = imuPitch;
     rollValues[i] = imuRoll;
@@ -1027,10 +1029,7 @@ void updateFilteredImuAngles() {
 
   imuPreviousTime = currentTime;
 
-  /*
-    Ilk okumada veya beklenmedik uzun bir duraklamada filtreye
-    cok buyuk zaman farki girmesini engelle.
-  */
+  // Ilk okuma veya uzun bir duraklama filtreyi bozmasin.
   if (elapsedTime <= 0.0 || elapsedTime > 0.20) {
     elapsedTime = 0.01;
   }
@@ -1064,11 +1063,8 @@ void updateFilteredImuAngles() {
     accelAngleY * (1.0 - IMU_ACCEL_SMOOTHING)
     + accAngleYRaw * IMU_ACCEL_SMOOTHING;
 
-  /*
-    Jiroskop hizli hareketlere iyi tepki verir fakat zamanla kayar.
-    Ivmeolcer uzun vadede yercekimini referans alir fakat sarsintidan
-    etkilenir. Tamamlayici filtre iki sensorun guclu yanlarini birlestirir.
-  */
+  // Tamamlayici filtre: jiroskop (hizli ama kayan) ile
+  // ivmeolcer (kararli ama sarsintili) birlestirilir.
   imuPitch =
     IMU_COMPLEMENTARY_ALPHA
     * (imuPitch + gyroX * elapsedTime)
@@ -1081,11 +1077,9 @@ void updateFilteredImuAngles() {
     + (1.0 - IMU_COMPLEMENTARY_ALPHA)
     * accelAngleY;
 
-  // En eski degeri toplamdan cikar.
   pitchSum -= pitchValues[imuAverageIndex];
   rollSum -= rollValues[imuAverageIndex];
 
-  // Yeni degeri pencereye ekle.
   pitchValues[imuAverageIndex] = imuPitch;
   rollValues[imuAverageIndex] = imuRoll;
 
@@ -1211,6 +1205,35 @@ bool isI2CDevicePresent(byte address) {
 }
 
 // ==================================================
+// I2C HATTINI TARAMA (HATA AYIKLAMA)
+// ==================================================
+
+void scanI2CBus() {
+  Serial.println("I2C hatti taraniyor...");
+
+  int foundCount = 0;
+
+  for (byte address = 1; address < 127; address++) {
+    Wire.beginTransmission(address);
+
+    if (Wire.endTransmission() == 0) {
+      Serial.print("Cihaz bulundu: 0x");
+
+      if (address < 16) {
+        Serial.print("0");
+      }
+
+      Serial.println(address, HEX);
+      foundCount++;
+    }
+  }
+
+  if (foundCount == 0) {
+    Serial.println("I2C hattinda hicbir cihaz bulunamadi!");
+  }
+}
+
+// ==================================================
 // ORTALANMIS YAZI YARDIMCISI
 // ==================================================
 
@@ -1254,7 +1277,6 @@ void drawCenteredText(
 void showStartScreen() {
   display.clearDisplay();
 
-  // Iki satir da ayni buyuklukte.
   drawCenteredText("BOMBA IMHA", 4, 2);
   drawCenteredText("KONSOLU", 23, 2);
 
@@ -1294,7 +1316,6 @@ void showMemoryScreen(int remainingSeconds) {
     codeText += String(targetCode[i]);
   }
 
-  // Kod artik ekranda tam ortalanir.
   drawCenteredText(codeText, 18, 3);
 
   String closeText = "KAPANIS: ";
@@ -1820,13 +1841,16 @@ void calibrateJoystick() {
   const int sampleCount = 100;
 
   for (int i = 0; i < sampleCount; i++) {
-    totalX += analogRead(JOY_X_PIN);
-    totalY += analogRead(JOY_Y_PIN);
+    totalX += Kumanda.xRead();
+    totalY += Kumanda.yRead();
     delay(10);
   }
 
   joystickCenterX = totalX / sampleCount;
   joystickCenterY = totalY / sampleCount;
+
+  filteredJoyX = joystickCenterX;
+  filteredJoyY = joystickCenterY;
 }
 
 // ==================================================
@@ -1838,8 +1862,19 @@ JoystickAction readJoystick() {
     return JOY_PRESS;
   }
 
-  int xValue = analogRead(JOY_X_PIN);
-  int yValue = analogRead(JOY_Y_PIN);
+  int rawX = Kumanda.xRead();
+  int rawY = Kumanda.yRead();
+
+  filteredJoyX =
+    ((filteredJoyX * JOY_FILTER_WEIGHT) + rawX)
+    / (JOY_FILTER_WEIGHT + 1);
+
+  filteredJoyY =
+    ((filteredJoyY * JOY_FILTER_WEIGHT) + rawY)
+    / (JOY_FILTER_WEIGHT + 1);
+
+  int xValue = filteredJoyX;
+  int yValue = filteredJoyY;
 
   if (!joystickReady) {
     bool xIsCentered =
@@ -1901,7 +1936,7 @@ JoystickAction readJoystick() {
 // ==================================================
 
 bool readJoystickButton() {
-  int reading = digitalRead(JOY_SW_PIN);
+  int reading = Kumanda.swRead();
 
   if (reading != lastButtonReading) {
     lastButtonChangeTime = millis();
